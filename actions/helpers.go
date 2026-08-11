@@ -15,6 +15,14 @@ func OpenInExplorer(path string) error {
 	return browser.OpenFile(path)
 }
 
+// OpenURL 在默认浏览器中打开链接。
+func OpenURL(url string) error {
+	if url == "" {
+		return nil
+	}
+	return browser.OpenURL(url)
+}
+
 // CopyToClipboard 把文本写入 Windows 剪贴板。
 // 使用 user32.dll 的 OpenClipboard / SetClipboardData / CloseClipboard。
 func CopyToClipboard(text string) error {

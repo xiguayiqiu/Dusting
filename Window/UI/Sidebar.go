@@ -154,7 +154,7 @@ func statusView() g.Widget {
 // 只渲染末尾部分则避免每帧重建 200 个 Text，扫描时界面保持流畅。
 func logsView() g.Widget {
 	return g.Child().
-		Size(-1, 200). // 固定高度：日志区内部滚动，不挤压上方 Tabs
+		Size(-1, 200).
 		Border(true).
 		Layout(
 			g.Custom(func() {
@@ -168,7 +168,11 @@ func logsView() g.Widget {
 					start = n - 60
 				}
 				for _, line := range state.State.Logs[start:] {
-					Text(ColorText2, line).Build()
+					c, ok := state.LogLevelColors[line.Level]
+					if !ok {
+						c = ColorText2
+					}
+					Text(c, line.Text).Build()
 				}
 			}),
 		)
@@ -187,6 +191,8 @@ func currentTabItems() []Cleaner.ScanItem {
 		return state.State.ResidualItems
 	case state.TabEmptyDir:
 		return state.State.EmptyDirItems
+	case state.TabNonC:
+		return state.State.NonCItems
 	}
 	return nil
 }
@@ -229,6 +235,9 @@ func dynamicActionArea() g.Widget {
 	}
 	if state.State.CurrentTab == state.TabEmptyDir {
 		return emptyDirActionArea()
+	}
+	if state.State.CurrentTab == state.TabNonC {
+		return nonCActionArea()
 	}
 	// 其他功能 tab：无扫描/清理操作，显示引导文字
 	if state.State.CurrentTab == state.TabTools {
@@ -361,7 +370,7 @@ func sidebarScanProgress() (done, total int, currentLabel string) {
 // onScanGarbage 扫描"垃圾"类：系统垃圾 + AppData + 程序残留。
 // 用 RunScans 顺序执行，整体一个进度条，3 段进度拼成 100%。
 func onScanGarbage() {
-	actions.AppendLog("=== 扫描垃圾（系统+AppData+残留）===")
+	actions.AppLog(state.LogHighlight, "=== 扫描垃圾（系统+AppData+残留）===")
 	actions.RunScans([]state.TabID{state.TabSystem, state.TabAppData, state.TabResidual})
 }
 
@@ -459,7 +468,7 @@ func dupActionArea() g.Widget {
 
 // onScanDupFiles 全盘扫描重复文件（跳过系统/程序/缓存目录）。
 func onScanDupFiles() {
-	actions.AppendLog("=== 扫描重复文件（全盘，跳过系统/程序/缓存目录）===")
+	actions.AppLog(state.LogHighlight, "=== 扫描重复文件 ===")
 	actions.RunScans([]state.TabID{state.TabDupFile})
 }
 
@@ -555,6 +564,90 @@ func emptyDirActionArea() g.Widget {
 		To(g.Button("扫描空文件夹").Size(-1, 40).OnClick(onScanEmptyDirs))
 }
 
+// nonCActionArea 非C盘清理 tab 的底部按钮区。
+func nonCActionArea() g.Widget {
+	scanned := !state.State.ScannedAt[state.TabNonC].IsZero()
+
+	if state.State.Cleaning {
+		return g.Column(
+			g.Style().
+				SetColor(g.StyleColorButton, ColorPanel).
+				SetColor(g.StyleColorButtonHovered, ColorPanel).
+				SetColor(g.StyleColorButtonActive, ColorPanel).
+				SetColor(g.StyleColorText, ColorTextMuted).
+				To(g.Button("清理中…").Size(-1, 40)),
+			g.Spacing(),
+			g.Custom(func() {
+				pct := state.State.CleanProgress
+				if pct < 0 {
+					pct = 0
+				}
+				if pct > 1 {
+					pct = 1
+				}
+				overlay := fmt.Sprintf("%d/%d  %s",
+					state.State.CleanProcessed, state.State.CleanTotal, state.State.CleanLabel)
+				g.ProgressBar(pct).Size(-1, 14).Overlay(overlay).Build()
+			}),
+			g.Spacing(),
+			g.Style().
+				SetColor(g.StyleColorButton, ColorDanger).
+				SetColor(g.StyleColorButtonHovered, color.RGBA{255, 100, 95, 255}).
+				SetColor(g.StyleColorButtonActive, color.RGBA{200, 60, 55, 255}).
+				SetColor(g.StyleColorText, ColorBg).
+				To(g.Button("取消清理").Size(-1, 28).OnClick(func() {
+					actions.CancelCurrentClean()
+				})),
+		)
+	}
+
+	_, noncScanning := actions.IsScanning(state.TabNonC)
+	if noncScanning {
+		return g.Column(
+			g.Style().
+				SetColor(g.StyleColorButton, ColorCard).
+				SetColor(g.StyleColorButtonHovered, ColorCard).
+				SetColor(g.StyleColorButtonActive, ColorCard).
+				SetColor(g.StyleColorText, ColorTextMuted).
+				To(g.Button("扫描非C盘…").Size(-1, 40)),
+			g.Spacing(),
+			g.Custom(func() {
+				pct := state.State.ScanProgressByTab[state.TabNonC]
+				if pct < 0 {
+					pct = 0
+				}
+				if pct > 1 {
+					pct = 1
+				}
+				overlay := fmt.Sprintf("%.0f%%  %s", pct*100, state.State.ScanLabelByTab[state.TabNonC])
+				g.ProgressBar(pct).Size(-1, 12).Overlay(overlay).Build()
+			}),
+		)
+	}
+
+	if scanned && len(state.State.NonCItems) > 0 {
+		return g.Style().
+			SetColor(g.StyleColorButton, ColorAccent).
+			SetColor(g.StyleColorButtonHovered, ColorAccentH).
+			SetColor(g.StyleColorButtonActive, ColorAccentA).
+			SetColor(g.StyleColorText, ColorBg).
+			To(g.Button("清理非C盘垃圾").Size(-1, 40).OnClick(onCleanAll))
+	}
+
+	return g.Style().
+		SetColor(g.StyleColorButton, ColorAccent).
+		SetColor(g.StyleColorButtonHovered, ColorAccentH).
+		SetColor(g.StyleColorButtonActive, ColorAccentA).
+		SetColor(g.StyleColorText, ColorBg).
+		To(g.Button("扫描非C盘").Size(-1, 40).OnClick(onScanNonC))
+}
+
+func onScanNonC() {
+	roots := state.State.NonCScanRoots
+	actions.AppendLog(fmt.Sprintf("=== 扫描非C盘 roots=%v ===", roots))
+	actions.RunNonCScan(roots)
+}
+
 // onScanEmptyDirs 全盘扫描空文件夹（跳过系统/程序/缓存目录）。
 func onScanEmptyDirs() {
 	actions.AppendLog("=== 扫描空文件夹（全盘，跳过系统/程序/缓存目录）===")
@@ -598,6 +691,9 @@ func onCleanAll() {
 	case state.TabEmptyDir:
 		items = state.State.EmptyDirItems
 		label = "空文件夹清理"
+	case state.TabNonC:
+		items = state.State.NonCItems
+		label = "非C盘清理"
 	case state.TabDupFile:
 		// 重复文件：走组选择逻辑
 		actions.AppendLog("[清理重复文件] 按钮被点击")
@@ -652,43 +748,34 @@ func onScanAll() {
 }
 
 func onSelectAll() {
-	for i := range state.State.SystemItems {
-		state.State.SystemItems[i].Selected = true
-	}
-	for i := range state.State.AppDataItems {
-		state.State.AppDataItems[i].Selected = true
-	}
-	for i := range state.State.UserItems {
-		state.State.UserItems[i].Selected = true
-	}
-	for i := range state.State.ResidualItems {
-		state.State.ResidualItems[i].Selected = true
-	}
-	for i := range state.State.DupItems {
-		state.State.DupItems[i].Selected = true
-	}
-	for i := range state.State.EmptyDirItems {
-		state.State.EmptyDirItems[i].Selected = true
-	}
+	setAllSelected(true)
 }
 
 func onUnselectAll() {
+	setAllSelected(false)
+}
+
+func setAllSelected(val bool) {
 	for i := range state.State.SystemItems {
-		state.State.SystemItems[i].Selected = false
+		if !nonCleanableCategories[state.State.SystemItems[i].Category] {
+			state.State.SystemItems[i].Selected = val
+		}
 	}
 	for i := range state.State.AppDataItems {
-		state.State.AppDataItems[i].Selected = false
+		if !nonCleanableCategories[state.State.AppDataItems[i].Category] {
+			state.State.AppDataItems[i].Selected = val
+		}
 	}
 	for i := range state.State.UserItems {
-		state.State.UserItems[i].Selected = false
+		state.State.UserItems[i].Selected = val
 	}
 	for i := range state.State.ResidualItems {
-		state.State.ResidualItems[i].Selected = false
+		state.State.ResidualItems[i].Selected = val
 	}
 	for i := range state.State.DupItems {
-		state.State.DupItems[i].Selected = false
+		state.State.DupItems[i].Selected = val
 	}
 	for i := range state.State.EmptyDirItems {
-		state.State.EmptyDirItems[i].Selected = false
+		state.State.EmptyDirItems[i].Selected = val
 	}
 }

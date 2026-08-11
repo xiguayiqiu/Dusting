@@ -2,10 +2,37 @@
 package state
 
 import (
+	"image/color"
 	"time"
 
 	"Dusting/Window/Cleaner"
 )
+
+// LogLevel 日志级别，决定文字颜色。
+type LogLevel int
+
+const (
+	LogInfo      LogLevel = iota // 普通信息
+	LogSuccess                   // 成功
+	LogWarn                      // 警告
+	LogError                     // 错误
+	LogHighlight                 // 高亮（关键步骤）
+)
+
+// LogLevelColors 日志级别对应颜色。
+var LogLevelColors = map[LogLevel]color.RGBA{
+	LogInfo:      {139, 148, 158, 255},
+	LogSuccess:   {63, 185, 80, 255},
+	LogWarn:      {210, 153, 34, 255},
+	LogError:     {248, 81, 73, 255},
+	LogHighlight: {63, 191, 192, 255},
+}
+
+// LogLine 单条日志。
+type LogLine struct {
+	Text  string
+	Level LogLevel
+}
 
 // TabID 标识右上角导航的当前选项。
 type TabID int
@@ -19,15 +46,16 @@ const (
 	TabWindow                 // 窗口句柄
 	TabDupFile                // 重复文件清理
 	TabEmptyDir               // 空文件夹清理
+	TabNonC                   // 非C盘清理
 	TabTools                  // 其他功能（系统小工具）
 )
 
 // TabNames 是右上角导航的标签文字（与 TabID 顺序对应）。
-var TabNames = []string{"系统垃圾", "AppData", "用户文件夹", "程序残留", "程序卸载", "窗口句柄", "重复文件", "空文件夹", "其他功能"}
+var TabNames = []string{"系统垃圾", "AppData", "用户文件夹", "程序残留", "程序卸载", "窗口句柄", "重复文件", "空文件夹", "非C盘清理", "其他功能"}
 
 // TabCount 是 tab 数量（扫描进度等 per-tab 状态用定长数组，
 // 避免扫描 goroutine 与 UI 主线程并发访问 map 触发 concurrent map 致命错误）。
-const TabCount = 9
+const TabCount = 10
 
 // AppState 是应用全局共享状态，由 giu 主循环读写。
 type AppState struct {
@@ -57,9 +85,10 @@ type AppState struct {
 	DupItems      []Cleaner.DupGroup // 重复文件分组
 	DupCleanItems []Cleaner.ScanItem // 重复文件清理时展平的待删文件
 	EmptyDirItems []Cleaner.ScanItem // 空文件夹清理：扫描到的空文件夹
+	NonCItems     []Cleaner.ScanItem // 非C盘清理：空文件夹/垃圾/缓存
 
 	// 通用日志
-	Logs []string
+	Logs []LogLine
 
 	// 通用 UI 状态
 	ConfirmOpen    bool               // 删除确认弹窗是否打开
@@ -81,6 +110,10 @@ type AppState struct {
 	// 空文件夹扫描点（用户选择的文件夹/盘符列表；为空则默认全盘扫描）
 	EmptyScanRoots  []string
 	EmptyDriveIndex int32 // 盘符下拉当前选中索引
+
+	// 非C盘清理扫描点（用户选择要扫描的非C盘盘符；为空则自动全选）
+	NonCScanRoots  []string
+	NonCDriveIndex int32 // 盘符下拉当前选中索引
 
 	// 鼠标追踪（句柄追踪 tab 内的"鼠标追踪"功能）
 	MouseTracking        bool                    // 是否处于追踪模式

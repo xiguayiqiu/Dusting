@@ -128,6 +128,7 @@ func scanAppxPackages(pf ProgressFunc) ([]UninstEntry, error) {
 			InstallLocation: pkgDir,
 			RegistryKey:     "Appx: " + fn,
 			Category:        "微软商店",
+			UninstallType:   "appx",
 			// UWP 无传统卸载命令；用 PowerShell 的 Remove-AppxPackage 作为
 			// 卸载入口，深度卸载流程（runUninstallerAndWait）可直接执行它。
 			UninstallString: `powershell -NoProfile -NonInteractive -Command "Remove-AppxPackage -Package '` + fn + `'"`,
@@ -241,32 +242,53 @@ func readUninstall(root registry.Key, sub string, out *[]UninstEntry, seen map[s
 			continue
 		}
 		entry := UninstEntry{
-			RegistryKey:     fmt.Sprintf(`%s\{%s}`, rootName(root), key),
-			RegistryHive:    rootName(root),
-			RegistrySubKey:  key,
-			InstallLocation: readString(sk, "InstallLocation"),
-			Publisher:       readString(sk, "Publisher"),
-			Version:         readString(sk, "DisplayVersion"),
-			UninstallString: readString(sk, "UninstallString"),
-			InstallDate:     readString(sk, "InstallDate"),
-			Name:            readString(sk, "DisplayName"),
-			DisplayIcon:     readString(sk, "DisplayIcon"),
+			RegistryKey:       fmt.Sprintf(`%s\{%s}`, rootName(root), key),
+			RegistryHive:      rootName(root),
+			RegistrySubKey:    key,
+			InstallLocation:   readString(sk, "InstallLocation"),
+			Publisher:         readString(sk, "Publisher"),
+			Version:           readString(sk, "DisplayVersion"),
+			UninstallString:   readString(sk, "UninstallString"),
+			QuietUninstallStr: readString(sk, "QuietUninstallString"),
+			InstallDate:       readString(sk, "InstallDate"),
+			Name:              readString(sk, "DisplayName"),
+			DisplayIcon:       readString(sk, "DisplayIcon"),
 		}
 		entry.EstimatedSizeKB, _ = readInt(sk, "EstimatedSize")
 		if strings.TrimSpace(entry.Name) == "" {
 			sk.Close()
 			continue
 		}
-		// 判定分类：系统组件(SystemComponent/NoRemove=1) > 无卸载命令的商店应用 > 普通应用
+		// 判定分类与卸载类型
 		sysComp, _ := readInt(sk, "SystemComponent")
 		noRemove, _ := readInt(sk, "NoRemove")
+		uninst := strings.TrimSpace(entry.UninstallString)
+		quiet := strings.TrimSpace(entry.QuietUninstallStr)
 		switch {
 		case sysComp == 1 || noRemove == 1:
 			entry.Category = "系统组件"
-		case strings.TrimSpace(entry.UninstallString) == "":
-			entry.Category = "微软商店"
+		case uninst == "" && quiet == "":
+			entry.Category = "无卸载程序"
 		default:
 			entry.Category = "用户安装应用"
+		}
+		// 卸载方式判定：MSI / EXE(unins/Setup) / 未知EXE / 无
+		uninstLow := strings.ToLower(uninst)
+		quietLow := strings.ToLower(quiet)
+		combinedLow := uninstLow + " " + quietLow
+		switch {
+		case strings.Contains(combinedLow, "msiexec"):
+			entry.UninstallType = "msi"
+		case strings.Contains(combinedLow, "unins") ||
+			strings.Contains(combinedLow, "uninst") ||
+			strings.Contains(combinedLow, "unwise") ||
+			strings.Contains(combinedLow, "setup") && strings.Contains(combinedLow, "uninstall") ||
+			strings.Contains(combinedLow, "/uninstall") ||
+			strings.Contains(combinedLow, "/remove") ||
+			strings.HasSuffix(strings.TrimSpace(uninstLow), ".exe") && strings.Contains(uninstLow, "un"):
+			entry.UninstallType = "exe/unins"
+		case uninst != "" || quiet != "":
+			entry.UninstallType = "exe"
 		}
 		// 预计算图标源路径（扫描阶段一次性完成，UI 直接使用，避免每帧解析）
 		entry.IconSource = resolveUninstallIcon(entry)
@@ -303,37 +325,51 @@ func rootName(k registry.Key) string {
 	return "?"
 }
 
-// RunUninstall 深度卸载：启动卸载程序并等待其结束后，
-// 自动清理程序残留的文件夹（安装目录 / AppData / ProgramData）与相关注册表项。
-// 整个流程在后台 goroutine 中执行，不阻塞 UI。
+// RunUninstall 启动程序卸载：使用注册表中程序自带的标准卸载命令。
+// 唤起卸载程序 GUI，等待用户操作完成，然后自动清理残留。
 func RunUninstall(entry UninstEntry) error {
 	cmd := entry.UninstallString
 	if cmd == "" {
 		return fmt.Errorf("无卸载命令")
 	}
-	go runDeepUninstall(entry)
+
+	// MsiExec：确保是卸载(/x)而非安装(/i)
+	if entry.UninstallType == "msi" {
+		low := strings.ToLower(cmd)
+		if strings.Contains(low, "/i{") || strings.Contains(low, "/i ") {
+			cmd = strings.Replace(cmd, "/i", "/x", 1)
+		}
+	}
+
+	go runDeepUninstall(entry, cmd)
 	return nil
 }
 
-// runDeepUninstall 后台执行深度卸载的完整流程。
-func runDeepUninstall(entry UninstEntry) {
+// runDeepUninstall 后台执行深度卸载的完整流程：
+//  1. 启动程序自带卸载程序 → 2. 等待退出 → 3. 清理残留目录 → 4. 清理注册表
+func runDeepUninstall(entry UninstEntry, cmd string) {
 	logf := func(format string, args ...interface{}) {
 		if LogHook != nil {
 			LogHook(fmt.Sprintf(format, args...))
 		}
 	}
-	logf("开始深度卸载: %s", entry.Name)
+	logf("=== 深度卸载: %s (%s) ===", entry.Name, entry.UninstallType)
+	logf("  卸载命令: %s", cmd)
 
 	// 1. 运行官方卸载程序并等待退出
-	if err := runUninstallerAndWait(entry.UninstallString); err != nil {
-		logf("卸载程序启动/运行异常: %v（继续清理残留）", err)
+	timeout := 10 * time.Minute
+	if entry.UninstallType == "msi" {
+		timeout = 30 * time.Minute // MSI 卸载可能很慢
+	}
+	if err := runUninstallerAndWait(cmd, timeout); err != nil {
+		logf("  卸载程序异常: %v（继续清理残留）", err)
 	}
 
-	// 2. 卸载器退出后通常还有子进程/延迟写盘，稍等片刻再清理
-	logf("等待卸载程序收尾…")
-	time.Sleep(3 * time.Second)
+	// 2. 卸载器退出后等待子进程收尾（3~5 秒）
+	logf("  等待卸载收尾…")
+	time.Sleep(4 * time.Second)
 
-	// 3. 清理残留文件夹
+	// 3. 清理残留文件夹（安装目录 + AppData + ProgramData）
 	folders := collectLeftoverFolders(entry)
 	removedFolders := 0
 	for _, p := range folders {
@@ -341,30 +377,78 @@ func runDeepUninstall(entry UninstEntry) {
 			removedFolders++
 			logf("  ✓ 已删除残留目录: %s", p)
 		} else {
-			logf("  ⊘ 残留目录删除失败（可能被占用）: %s", p)
+			logf("  ⊘ 残留目录删除失败(可能被占用): %s", p)
 		}
 	}
 
-	// 4. 清理残留注册表
+	// 4. 清理残留注册表项
 	removedKeys := deleteLeftoverRegistry(entry)
 
-	logf("深度卸载完成：删除 %d 个残留文件夹，清理 %d 个注册表项",
+	logf("=== 卸载完成: 删除 %d 个残留目录, 清理 %d 个注册表项 ===",
 		removedFolders, removedKeys)
 }
 
-// runUninstallerAndWait 执行 UninstallString 并等待进程退出。
-// 卸载程序可能需要 UAC 确认或用户交互，属正常等待。
-// 若超过 10 分钟仍未退出（某些卸载器会驻留后台进程），强制结束并继续清理残留。
-func runUninstallerAndWait(cmd string) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+// runUninstallerAndWait 执行卸载命令并等待进程退出。
+// 直接启动 exe（不经过 cmd /c），确保卸载程序 GUI 正常唤起。
+func runUninstallerAndWait(cmd string, timeout time.Duration) error {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	// 用 cmd /c 包裹：支持带引号的完整命令行
-	c := exec.CommandContext(ctx, "cmd", "/c", cmd)
+
+	// 提取 exe 路径与参数
+	exePath, args := splitUninstallCmd(cmd)
+	workDir := ""
+	if exePath != "" && Util.PathExists(exePath) {
+		workDir = filepath.Dir(exePath)
+	}
+
+	var c *exec.Cmd
+	if exePath != "" && Util.PathExists(exePath) {
+		// 直接启动卸载 exe，不经过 cmd /c（cmd /c 会导致部分卸载程序无法正常唤起）
+		c = exec.CommandContext(ctx, exePath, args...)
+	} else {
+		// 兜底：复杂命令（如 powershell、RunDll32 等）仍用 cmd /c
+		c = exec.CommandContext(ctx, "cmd", "/c", cmd)
+	}
+	if workDir != "" {
+		c.Dir = workDir
+	}
 	err := c.Run()
 	if ctx.Err() == context.DeadlineExceeded {
-		return fmt.Errorf("等待卸载程序超时（10 分钟）")
+		return fmt.Errorf("等待卸载程序超时 (%v)", timeout)
 	}
 	return err
+}
+
+// splitUninstallCmd 从 UninstallString 中拆分 exe 路径与参数。
+// "C:\a\unins000.exe" /S → (C:\a\unins000.exe, [/S])
+func splitUninstallCmd(cmd string) (exe string, args []string) {
+	cmd = strings.TrimSpace(cmd)
+	if cmd == "" {
+		return "", nil
+	}
+	// 带引号的 exe
+	if strings.HasPrefix(cmd, `"`) {
+		end := strings.Index(cmd[1:], `"`)
+		if end > 0 {
+			exe = cmd[1 : end+1]
+			rest := strings.TrimSpace(cmd[end+2:])
+			if rest != "" {
+				args = strings.Fields(rest)
+			}
+			return exe, args
+		}
+	}
+	// 无引号：取第一个空格前的部分
+	if idx := strings.IndexAny(cmd, " \t"); idx > 0 {
+		exe = cmd[:idx]
+		rest := strings.TrimSpace(cmd[idx+1:])
+		if rest != "" {
+			args = strings.Fields(rest)
+		}
+		return exe, args
+	}
+	// 整个就是 exe
+	return cmd, nil
 }
 
 // --- 图标源路径解析 --------------------------------------------------------
@@ -372,6 +456,7 @@ func runUninstallerAndWait(cmd string) error {
 // ResolveInstallDir 解析程序的安装位置（供 UI"打开目录"使用）：
 //  1. 优先 InstallLocation（存在即返回）
 //  2. InstallLocation 缺失/无效时，从 UninstallString 提取 exe 所在目录
+//
 // 全部无效返回 ""。
 func ResolveInstallDir(entry UninstEntry) string {
 	if loc := normalizeIconPath(entry.InstallLocation); loc != "" && Util.PathExists(loc) {

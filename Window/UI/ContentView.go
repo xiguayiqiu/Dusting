@@ -4,6 +4,7 @@ package UI
 import (
 	"fmt"
 	"image/color"
+	"os"
 	"path/filepath"
 	"strings"
 
@@ -25,9 +26,9 @@ func ContentView() g.Widget {
 			"系统垃圾",
 			"⚠ 将永久删除所选项，建议先关闭其他程序")
 	case state.TabAppData:
-		return scanTabView("AppData 专项", state.TabAppData,
-			"AppData",
-			"清理浏览器缓存、应用缓存等")
+		return scanTabView("AppData专项", state.TabAppData,
+			"AppData专项",
+			"僵尸目录默认不勾选；缓存项仅在白名单内自动勾选，建议先滚动浏览")
 	case state.TabUser:
 		return scanTabView("用户文件夹", state.TabUser,
 			"用户文件夹",
@@ -44,6 +45,8 @@ func ContentView() g.Widget {
 		return dupFileView()
 	case state.TabEmptyDir:
 		return emptyDirView()
+	case state.TabNonC:
+		return nonCView()
 	case state.TabTools:
 		return toolsView()
 	}
@@ -523,6 +526,8 @@ func getTabItems(tab state.TabID) []Cleaner.ScanItem {
 		return state.State.ResidualItems
 	case state.TabEmptyDir:
 		return state.State.EmptyDirItems
+	case state.TabNonC:
+		return state.State.NonCItems
 	}
 	return nil
 }
@@ -540,6 +545,8 @@ func setTabItems(tab state.TabID, items []Cleaner.ScanItem) {
 		state.State.ResidualItems = items
 	case state.TabEmptyDir:
 		state.State.EmptyDirItems = items
+	case state.TabNonC:
+		state.State.NonCItems = items
 	}
 }
 
@@ -575,11 +582,15 @@ func pathCell(path string) g.Widget {
 }
 
 // itemActionCell 渲染"操作"单元格：打开目录 + 复制路径 两个小按钮。
-// 两个按钮都用 Size(-1, 24) 让它们均分单元列宽度（列越宽按钮越大）。
+// 文件项打开所在文件夹；目录项直接打开目录。
 func itemActionCell(path string) g.Widget {
+	openPath := path
+	if info, err := os.Stat(path); err == nil && !info.IsDir() {
+		openPath = filepath.Dir(path)
+	}
 	return g.Row(
 		g.Button("打开").Size(-1, 24).OnClick(func() {
-			if err := actions.OpenInExplorer(path); err != nil {
+			if err := actions.OpenInExplorer(openPath); err != nil {
 				actions.AppendLog("打开失败: " + err.Error())
 			}
 		}),
@@ -668,8 +679,30 @@ func scanResultSummary(tab state.TabID) g.Widget {
 	})
 }
 
+// nonCleanableCategories 不可清理的目录分类（仅信息展示，不允许勾选删除）。
+var nonCleanableCategories = map[string]bool{
+	"受保护目录": true,
+	"已安装程序": true,
+	"便携版应用": true,
+	"运行中应用": true,
+}
+
+// zombieCategories 可勾选的僵尸/残留类目录（"全选僵尸"按钮的作用范围）。
+var zombieCategories = map[string]bool{
+	"僵尸目录·确认": true,
+	"僵尸目录":    true,
+	"可能残留":    true,
+}
+
+// isZombieCat 判断分类是否属于确认的僵尸目录（"全选僵尸"按钮的作用范围）。
+// 注意：不含"可能残留"——那是 <30 天仍有活动的目录，程序可能仍在使用。
+func isZombieCat(cat string) bool {
+	return cat == "僵尸目录·确认" || cat == "僵尸目录"
+}
+
 // itemsTable 渲染指定 tab 的扫描结果表格。
 // 关键：直接从 state 获取 items，确保 Checkbox 绑定到原始数据。
+// 对于不可清理的分类，不显示复选框（用"—"占位）。
 func itemsTable(tab state.TabID) g.Widget {
 	items := getTabItems(tab)
 	if len(items) == 0 {
@@ -684,13 +717,35 @@ func itemsTable(tab state.TabID) g.Widget {
 			nameColor = ColorDanger
 		case "更新残留":
 			nameColor = ColorWarning
+		case "僵尸目录·确认":
+			nameColor = ColorDanger
+		case "僵尸目录":
+			nameColor = color.RGBA{185, 165, 110, 255}
+		case "可能残留":
+			nameColor = color.RGBA{200, 155, 90, 255}
+		case "便携版应用", "运行中应用":
+			nameColor = color.RGBA{140, 160, 185, 255}
+		case "已安装程序":
+			nameColor = color.RGBA{120, 130, 145, 255}
+		case "受保护目录":
+			nameColor = color.RGBA{100, 105, 115, 255}
 		case "动态发现", "残留":
 			nameColor = ColorText2
+		case "动态发现·谨慎":
+			nameColor = ColorWarning
 		}
-		// 获取指向当前 item 的指针，确保所有绑定都指向同一个元素
 		itemPtr := &items[i]
+
+		// 不可清理的项：不显示复选框，用 "—" 占位
+		var checkWidget g.Widget
+		if nonCleanableCategories[items[i].Category] {
+			checkWidget = Text(ColorTextMuted, "—")
+		} else {
+			checkWidget = g.Checkbox("", &itemPtr.Selected)
+		}
+
 		rows = append(rows, g.TableRow(
-			g.Checkbox("", &itemPtr.Selected),
+			checkWidget,
 			itemNameCell(itemPtr.Name, nameColor, itemPtr.Note),
 			Text(ColorText2, itemPtr.Category),
 			Text(ColorBySize(itemPtr.Size), FormatSize(itemPtr.Size)),
@@ -776,21 +831,47 @@ func scanTabView(title string, tab state.TabID, logTag, warning string) g.Widget
 			g.Button("全选").Size(70, 26).OnClick(func() {
 				currentItems := getTabItems(tab)
 				for i := range currentItems {
-					currentItems[i].Selected = true
+					if !nonCleanableCategories[currentItems[i].Category] {
+						currentItems[i].Selected = true
+					}
+				}
+			}),
+			g.Spacing(),
+			g.Button("全选僵尸").Size(90, 26).OnClick(func() {
+				currentItems := getTabItems(tab)
+				for i := range currentItems {
+					if !nonCleanableCategories[currentItems[i].Category] {
+						currentItems[i].Selected = isZombieCat(currentItems[i].Category)
+					}
+				}
+			}),
+			g.Spacing(),
+			g.Button("全选空文件夹").Size(110, 26).OnClick(func() {
+				currentItems := getTabItems(tab)
+				for i := range currentItems {
+					if !nonCleanableCategories[currentItems[i].Category] && currentItems[i].IsDir && currentItems[i].Size == 0 {
+						currentItems[i].Selected = true
+					} else if !nonCleanableCategories[currentItems[i].Category] && !isZombieCat(currentItems[i].Category) {
+						currentItems[i].Selected = false
+					}
 				}
 			}),
 			g.Spacing(),
 			g.Button("反选").Size(70, 26).OnClick(func() {
 				currentItems := getTabItems(tab)
 				for i := range currentItems {
-					currentItems[i].Selected = !currentItems[i].Selected
+					if !nonCleanableCategories[currentItems[i].Category] {
+						currentItems[i].Selected = !currentItems[i].Selected
+					}
 				}
 			}),
 			g.Spacing(),
 			g.Button("全不选").Size(80, 26).OnClick(func() {
 				currentItems := getTabItems(tab)
 				for i := range currentItems {
-					currentItems[i].Selected = false
+					if !nonCleanableCategories[currentItems[i].Category] {
+						currentItems[i].Selected = false
+					}
 				}
 			}),
 		)
@@ -957,7 +1038,30 @@ func uninstNameColor(publisher string) color.RGBA {
 }
 
 // uninstCategories 程序卸载页的分类下拉选项（与 state.UninstCatIndex 对应）。
-var uninstCategories = []string{"全部", "用户安装应用", "系统组件", "微软商店"}
+var uninstCategories = []string{"全部", "用户安装应用", "系统组件", "微软商店", "无卸载程序"}
+
+// uninstTypeLabel 卸载方式中文标签。
+var uninstTypeLabel = map[string]string{
+	"exe/unins": "自带卸载",
+	"msi":       "MSI 安装",
+	"exe":       "EXE 安装",
+	"appx":      "商店应用",
+	"":          "—",
+}
+
+// uninstTypeColor 卸载方式对应颜色。
+func uninstTypeColor(t string) color.RGBA {
+	switch t {
+	case "exe/unins":
+		return ColorSuccess // 绿色：自带卸载程序
+	case "msi":
+		return ColorAccent // 青色：MSI
+	case "appx":
+		return ColorText2 // 灰色：商店
+	default:
+		return ColorTextMuted
+	}
+}
 
 // filterUninst 根据 state.UninstFilter 过滤程序列表（不区分大小写、子串匹配）。
 // 同时按 state.UninstCatIndex 分类过滤。
@@ -985,9 +1089,19 @@ func uninstallView() g.Widget {
 	all := state.State.UninstItems
 	rows := filterUninst(all)
 
-	// 顶部：标题 + 重新扫描按钮 + 分类下拉 + 过滤 + 状态
+	// 顶部：标题 + 重新扫描按钮 + Geek 推荐 + 分类下拉 + 过滤 + 状态
 	header := g.Row(
 		Text(ColorAccent, "程序卸载"),
+		g.Spacing(),
+		// Geek Uninstaller 推荐按钮（悬停提示）
+		g.Custom(func() {
+			g.Button("Geek").Size(55, 28).OnClick(func() {
+				if err := actions.OpenURL("https://geekuninstaller.com/download"); err != nil {
+					actions.AppendLog("打开 Geek 链接失败: " + err.Error())
+				}
+			}).Build()
+			g.Tooltip("这是一个免费好用的程序卸载工具，卸载更加干净！\n免费版本已经足够使用！").Build()
+		}),
 		g.Spacing(),
 		// 重新扫描按钮
 		func() g.Widget {
@@ -1072,6 +1186,11 @@ func uninstallView() g.Widget {
 			),
 			Text(ColorText2, rr.Publisher),
 			Text(ColorTextMuted, rr.Version),
+			// 卸载方式：绿色=自带卸载 / 青色=MSI / 灰色=其他
+			tooltippedCell(
+				Text(uninstTypeColor(rr.UninstallType), uninstTypeLabel[rr.UninstallType]),
+				"卸载方式："+uninstTypeLabel[rr.UninstallType],
+			),
 			Text(ColorBySize(rr.EstimatedSizeKB*1024), size),
 			Text(ColorTextMuted, date),
 			tooltippedCell(Text(ColorTextMuted, loc), rr.InstallLocation),
@@ -1122,6 +1241,7 @@ func uninstallView() g.Widget {
 				g.TableColumn("名称").InnerWidthOrWeight(5),
 				g.TableColumn("发布者").InnerWidthOrWeight(2.5),
 				g.TableColumn("版本").InnerWidthOrWeight(1.2),
+				g.TableColumn("方式").InnerWidthOrWeight(1),
 				g.TableColumn("大小").InnerWidthOrWeight(1.5),
 				g.TableColumn("安装日期").InnerWidthOrWeight(1.2),
 				// 安装位置权重最大
@@ -1722,6 +1842,225 @@ func dupFileView() g.Widget {
 		g.Spacing(),
 		bottomRow,
 	)
+}
+
+// --- 非C盘清理 tab ----------------------------------------------------------
+
+func nonCView() g.Widget {
+	items := state.State.NonCItems
+	scanned := !state.State.ScannedAt[state.TabNonC].IsZero()
+	scanning := state.State.Scanning
+	drives := Cleaner.NonCDrives()
+
+	header := g.Row(
+		Text(ColorAccent, "非C盘清理"),
+		g.Spacing(),
+		func() g.Widget {
+			if scanning {
+				return g.Style().
+					SetColor(g.StyleColorButton, ColorCard).
+					SetColor(g.StyleColorButtonHovered, ColorCard).
+					SetColor(g.StyleColorButtonActive, ColorCard).
+					SetColor(g.StyleColorText, ColorTextMuted).
+					To(g.Button("↻ 重新扫描").Size(110, 28))
+			}
+			return g.Button("↻ 重新扫描").Size(110, 28).OnClick(func() {
+				actions.RunNonCScan(state.State.NonCScanRoots)
+			})
+		}(),
+		g.Spacing(),
+		func() g.Widget {
+			return Text(ColorText2, fmt.Sprintf("目标磁盘: %d 个", len(drives)))
+		}(),
+		g.Spacing(),
+		scanStatusLabel(state.TabNonC),
+	)
+
+	// 统计
+	selTotal := 0
+	var selSize int64
+	emptyCount, cacheCount, junkCount, riskyCount := 0, 0, 0, 0
+	for _, it := range items {
+		c := it.Category
+		switch {
+		case c == "空文件夹":
+			emptyCount++
+		case c == "缓存目录":
+			cacheCount++
+		case c == "垃圾文件":
+			junkCount++
+		case c == "疑似缓存":
+			riskyCount++
+		}
+		if it.Selected {
+			selTotal++
+			selSize += it.Size
+		}
+	}
+	summary := g.Custom(func() {
+		Text(ColorText2, "空文件夹 ").Build()
+		g.SameLine()
+		Text(ColorAccent, fmt.Sprintf("%d", emptyCount)).Build()
+		g.SameLine()
+		Text(ColorText2, "  缓存 ").Build()
+		g.SameLine()
+		Text(ColorAccent, fmt.Sprintf("%d", cacheCount)).Build()
+		g.SameLine()
+		Text(ColorText2, "  垃圾 ").Build()
+		g.SameLine()
+		Text(ColorAccent, fmt.Sprintf("%d", junkCount)).Build()
+		g.SameLine()
+		Text(ColorText2, "  疑似 ").Build()
+		g.SameLine()
+		Text(ColorWarning, fmt.Sprintf("%d", riskyCount)).Build()
+		g.SameLine()
+		Text(ColorText2, "  已选 ").Build()
+		g.SameLine()
+		Text(ColorAccent, fmt.Sprintf("%d", selTotal)).Build()
+		g.SameLine()
+		Text(ColorText2, "  预计释放 ").Build()
+		g.SameLine()
+		Text(ColorSuccess, Util.FormatSize(selSize)).Build()
+	})
+
+	// 全选/反选
+	var selectRow g.Widget
+	if scanned && len(items) > 0 {
+		selectRow = g.Row(
+			g.Button("全选").Size(70, 26).OnClick(func() {
+				for i := range state.State.NonCItems {
+					state.State.NonCItems[i].Selected = true
+				}
+			}),
+			g.Spacing(),
+			g.Button("全不选").Size(80, 26).OnClick(func() {
+				for i := range state.State.NonCItems {
+					state.State.NonCItems[i].Selected = false
+				}
+			}),
+		)
+	} else {
+		selectRow = g.Custom(func() {})
+	}
+
+	// 底部清理按钮
+	var bottomRow g.Widget
+	if scanning {
+		bottomRow = g.Row(
+			Text(ColorTextMuted, "扫描中，请稍候…"),
+		)
+	} else if state.State.Cleaning {
+		bottomRow = g.Row(
+			Text(ColorTextMuted, "清理中…  "+state.State.CleanLabel),
+		)
+	} else if !scanned {
+		bottomRow = g.Row(
+			Text(ColorTextMuted, "→ 请先点击「重新扫描」查找非C盘垃圾"),
+		)
+	} else if len(items) == 0 {
+		bottomRow = g.Row(
+			Text(ColorTextMuted, "未发现可清理项。"+cmdTip(drives)),
+		)
+	} else {
+		bottomRow = g.Row(
+			PrimaryButton("开始清理", func() {
+				actions.RequestClean(state.TabNonC, state.State.NonCItems, "非C盘清理")
+			}),
+			g.Spacing(),
+			Text(ColorTextMuted, cmdTip(drives)),
+		)
+	}
+
+	if len(drives) == 0 {
+		return g.Column(
+			header,
+			g.Spacing(),
+			Text(ColorTextMuted, "(未检测到非C盘固定磁盘)"),
+		)
+	}
+
+	// 盘符选择器：下拉选什么就扫什么
+	drivesList := Cleaner.NonCDrives()
+	if len(drivesList) == 0 {
+		drivesList = []string{"(无)"}
+	}
+	// 在最前面插入"全部非C盘"选项
+	drivesWithAll := make([]string, 1, len(drivesList)+1)
+	drivesWithAll[0] = "全部非C盘"
+	drivesWithAll = append(drivesWithAll, drivesList...)
+
+	driveIdx := &state.State.NonCDriveIndex
+	if int(*driveIdx) >= len(drivesWithAll) {
+		*driveIdx = 0
+	}
+	// 同步：把下拉选中的盘符写入 NonCScanRoots（供扫描读取），"全部"则清空
+	updateTarget := func() {
+		idx := int(*driveIdx)
+		if idx <= 0 || idx >= len(drivesWithAll) {
+			state.State.NonCScanRoots = nil // 全部
+		} else {
+			state.State.NonCScanRoots = []string{drivesWithAll[idx]}
+		}
+	}
+	driveSelector := g.Column(
+		g.Row(
+			Text(ColorText2, "选择磁盘 "),
+			g.Spacing(),
+			func() g.Widget {
+				return g.Combo("##noncDrive", drivesWithAll[*driveIdx], drivesWithAll, driveIdx).
+					OnChange(updateTarget)
+			}(),
+			g.Spacing(),
+			Text(ColorTextMuted, "→ 点击左侧「扫描非C盘」"),
+		),
+	)
+
+	if !scanned {
+		return g.Column(
+			header,
+			g.Spacing(),
+			driveSelector,
+			g.Spacing(),
+			scanProgressBar(state.TabNonC),
+			summary,
+			g.Spacing(),
+			bottomRow,
+		)
+	}
+	if len(items) == 0 {
+		return g.Column(
+			header,
+			g.Spacing(),
+			driveSelector,
+			g.Spacing(),
+			scanProgressBar(state.TabNonC),
+			summary,
+			g.Spacing(),
+			bottomRow,
+		)
+	}
+
+	return g.Column(
+		header,
+		g.Spacing(),
+		driveSelector,
+		g.Spacing(),
+		scanProgressBar(state.TabNonC),
+		summary,
+		g.Spacing(),
+		selectRow,
+		g.Spacing(),
+		itemsTable(state.TabNonC),
+		g.Spacing(),
+		bottomRow,
+	)
+}
+
+func cmdTip(drives []string) string {
+	if len(drives) == 0 {
+		return ""
+	}
+	return fmt.Sprintf("扫描范围：%s", strings.Join(drives, "、"))
 }
 
 // --- 空文件夹清理 tab -------------------------------------------------------

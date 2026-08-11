@@ -21,19 +21,21 @@ type ScanItem struct {
 
 // UninstEntry 表示注册表中的一项已安装程序。
 type UninstEntry struct {
-	Name            string
-	Publisher       string
-	Version         string
-	InstallLocation string
-	UninstallString string
-	EstimatedSizeKB int64
-	InstallDate     string
-	RegistryKey     string // 便于定位/调试
-	DisplayIcon     string // 来自注册表 DisplayIcon（可能是 .exe 或 .ico）
-	IconSource      string // 解析后用于提取图标的真实路径（扫描时预计算）
-	RegistryHive    string // "HKLM" / "HKCU"
-	RegistrySubKey  string // 如 SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{GUID}
-	Category        string // 分类：用户安装应用 / 系统组件 / 微软商店
+	Name              string
+	Publisher         string
+	Version           string
+	InstallLocation   string
+	UninstallString   string
+	QuietUninstallStr string // 注册表 QuietUninstallString（静默卸载命令）
+	UninstallType     string // 卸载方式：exe / msi / appx / none
+	EstimatedSizeKB   int64
+	InstallDate       string
+	RegistryKey       string // 便于定位/调试
+	DisplayIcon       string // 来自注册表 DisplayIcon（可能是 .exe 或 .ico）
+	IconSource        string // 解析后用于提取图标的真实路径（扫描时预计算）
+	RegistryHive      string // "HKLM" / "HKCU"
+	RegistrySubKey    string // 如 SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{GUID}
+	Category          string // 分类：用户安装应用 / 系统组件 / 微软商店 / 无卸载程序
 }
 
 // DupGroup 表示一组内容完全相同的文件。

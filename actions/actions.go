@@ -37,20 +37,20 @@ func init() {
 func CancelDupScan() {
 	dupScanCancel.Store(true)
 	state.State.ScanLabelByTab[state.TabDupFile] = "正在取消…"
-	AppendLog("正在取消重复文件扫描…")
+	AppLog(state.LogWarn, "正在取消重复文件扫描…")
 }
 
 // CancelEmptyScan 请求取消正在进行的空文件夹扫描。
 func CancelEmptyScan() {
 	emptyScanCancel.Store(true)
 	state.State.ScanLabelByTab[state.TabEmptyDir] = "正在取消…"
-	AppendLog("正在取消空文件夹扫描…")
+	AppLog(state.LogWarn, "正在取消空文件夹扫描…")
 }
 
 // CancelCurrentClean 请求取消正在进行的清理（处理完当前项后停止）。
 func CancelCurrentClean() {
 	cleanCancel.Store(true)
-	AppendLog("正在取消清理…（处理完当前项后停止）")
+	AppLog(state.LogWarn, "正在取消清理…（处理完当前项后停止）")
 }
 
 // IsScanning 询问某 tab 当前是否在扫描。
@@ -90,6 +90,8 @@ func clearTabItems(tab state.TabID) {
 		state.State.DupCleanItems = nil
 	case state.TabEmptyDir:
 		state.State.EmptyDirItems = nil
+	case state.TabNonC:
+		state.State.NonCItems = nil
 	}
 }
 
@@ -149,8 +151,8 @@ func RunScans(tabs []state.TabID) {
 			// 避免直接崩溃闪退（"扫描时闪退"的最常见来源是扫描器 panic）。
 			defer func() {
 				if r := recover(); r != nil {
-					AppendLog(fmt.Sprintf("[%s] 扫描发生异常: %v", tabName(tab), r))
-					AppendLog("调用栈: " + string(debug.Stack()))
+					AppLog(state.LogError, "[%s] 扫描发生异常: %v", tabName(tab), r)
+					AppLog(state.LogError, "调用栈: %s", string(debug.Stack()))
 					state.State.ScanLabelByTab[tab] = fmt.Sprintf("%s 扫描异常", tabName(tab))
 					state.State.ScanProgressByTab[tab] = 1
 					state.State.ScannedAt[tab] = time.Time{}
@@ -237,31 +239,31 @@ func runSingleScan(tab state.TabID, pf Cleaner.ProgressFunc) {
 	case state.TabSystem:
 		items := Cleaner.ScanSystemJunk(pf)
 		state.State.SystemItems = items
-		AppendLog(fmt.Sprintf("系统垃圾 扫描完成 %d 项 (%d ms)", len(items), time.Since(now).Milliseconds()))
+		AppLog(state.LogSuccess, "系统垃圾 扫描完成 %d 项 (%d ms)", len(items), time.Since(now).Milliseconds())
 	case state.TabAppData:
 		items := Cleaner.ScanAppData(pf)
 		state.State.AppDataItems = items
-		AppendLog(fmt.Sprintf("AppData 扫描完成 %d 项 (%d ms)", len(items), time.Since(now).Milliseconds()))
+		AppLog(state.LogSuccess, "AppData 扫描完成 %d 项 (%d ms)", len(items), time.Since(now).Milliseconds())
 	case state.TabUser:
 		items := Cleaner.ScanUserFolder(pf)
 		state.State.UserItems = items
-		AppendLog(fmt.Sprintf("用户文件夹 扫描完成 %d 项 (%d ms)", len(items), time.Since(now).Milliseconds()))
+		AppLog(state.LogSuccess, "用户文件夹 扫描完成 %d 项 (%d ms)", len(items), time.Since(now).Milliseconds())
 	case state.TabResidual:
 		items := Cleaner.ScanResiduals(pf)
 		state.State.ResidualItems = items
-		AppendLog(fmt.Sprintf("程序残留 扫描完成 %d 项 (%d ms)", len(items), time.Since(now).Milliseconds()))
+		AppLog(state.LogSuccess, "程序残留 扫描完成 %d 项 (%d ms)", len(items), time.Since(now).Milliseconds())
 	case state.TabUninstall:
 		items, err := Cleaner.ScanInstalled(pf)
 		if err != nil {
-			AppendLog("扫描已安装程序失败: " + err.Error())
+			AppLog(state.LogError, "扫描已安装程序失败: %s", err.Error())
 		} else {
 			state.State.UninstItems = items
-			AppendLog(fmt.Sprintf("已安装程序 共 %d 项 (%d ms)", len(items), time.Since(now).Milliseconds()))
+			AppLog(state.LogSuccess, "已安装程序 共 %d 项 (%d ms)", len(items), time.Since(now).Milliseconds())
 		}
 	case state.TabWindow:
 		items := Cleaner.EnumerateWindows(pf)
 		state.State.WindowItems = items
-		AppendLog(fmt.Sprintf("窗口句柄 共 %d 个 (%d ms)", len(items), time.Since(now).Milliseconds()))
+		AppLog(state.LogSuccess, "窗口句柄 共 %d 个 (%d ms)", len(items), time.Since(now).Milliseconds())
 	case state.TabDupFile:
 		// 每次扫描前重置取消标志
 		dupScanCancel.Store(false)
@@ -275,7 +277,7 @@ func runSingleScan(tab state.TabID, pf Cleaner.ProgressFunc) {
 			return // 已取消：不写入结果（收尾逻辑里统一处理）
 		}
 		state.State.DupItems = items
-		AppendLog(fmt.Sprintf("重复文件 共 %d 组 (%d ms)", len(items), time.Since(now).Milliseconds()))
+		AppLog(state.LogSuccess, "重复文件 共 %d 组 (%d ms)", len(items), time.Since(now).Milliseconds())
 	case state.TabEmptyDir:
 		// 每次扫描前重置取消标志
 		emptyScanCancel.Store(false)
@@ -288,8 +290,59 @@ func runSingleScan(tab state.TabID, pf Cleaner.ProgressFunc) {
 			return // 已取消：不写入结果
 		}
 		state.State.EmptyDirItems = items
-		AppendLog(fmt.Sprintf("空文件夹 共 %d 个 (%d ms)", len(items), time.Since(now).Milliseconds()))
+		AppLog(state.LogSuccess, "空文件夹 共 %d 个 (%d ms)", len(items), time.Since(now).Milliseconds())
+	case state.TabNonC:
+		roots := state.State.NonCScanRoots
+		items := Cleaner.ScanNonC(roots, pf)
+		state.State.NonCItems = items
+		AppLog(state.LogSuccess, "非C盘清理 共 %d 项 (%d ms)", len(items), time.Since(now).Milliseconds())
 	}
+}
+
+// RunNonCScan 非C盘专用扫描：在触发时捕获盘符，传递给 goroutine。
+func RunNonCScan(roots []string) {
+	clearTabItems(state.TabNonC)
+
+	tab := state.TabNonC
+	if _, busy := scanningTabs.Load(tab); busy {
+		AppendLog("非C盘扫描已在运行中，请稍候…")
+		return
+	}
+	tabPF := makeTabPF(tab)
+	state.State.ScanProgressByTab[tab] = 0
+	state.State.ScanLabelByTab[tab] = "开始扫描非C盘…"
+	state.State.ScannedAt[tab] = time.Time{}
+	scanningTabs.Store(tab, struct{}{})
+	state.State.Scanning = true
+
+	go func(capturedRoots []string) {
+		defer func() {
+			if r := recover(); r != nil {
+				AppendLog(fmt.Sprintf("[非C盘] 扫描异常: %v", r))
+				state.State.ScanLabelByTab[tab] = "非C盘 扫描异常"
+				state.State.ScanProgressByTab[tab] = 1
+				scanningTabs.Delete(tab)
+				empty := true
+				scanningTabs.Range(func(_, _ interface{}) bool { empty = false; return false })
+				if empty {
+					state.State.Scanning = false
+				}
+			}
+		}()
+		now := time.Now()
+		items := Cleaner.ScanNonC(capturedRoots, tabPF)
+		state.State.NonCItems = items
+		state.State.ScanLabelByTab[tab] = "非C盘 扫描完成"
+		state.State.ScanProgressByTab[tab] = 1
+		state.State.ScannedAt[tab] = time.Now()
+		AppendLog(fmt.Sprintf("非C盘清理 共 %d 项 (%d ms)", len(items), time.Since(now).Milliseconds()))
+		scanningTabs.Delete(tab)
+		empty := true
+		scanningTabs.Range(func(_, _ interface{}) bool { empty = false; return false })
+		if empty {
+			state.State.Scanning = false
+		}
+	}(roots)
 }
 
 // tabName 给 UI 显示用的 tab 中文名。
@@ -311,6 +364,8 @@ func tabName(tab state.TabID) string {
 		return "重复文件"
 	case state.TabEmptyDir:
 		return "空文件夹"
+	case state.TabNonC:
+		return "非C盘清理"
 	}
 	return "?"
 }
@@ -388,16 +443,16 @@ func CleanItems(tab state.TabID, items []Cleaner.ScanItem, label string) {
 		}, cancelFn)
 
 		// 记录详细结果
-		AppendLog(fmt.Sprintf("[%s] 清理完成 删除=%d 失败=%d 释放=%s",
-			label, deleted, failed, Util.FormatSize(freed)))
+		AppLog(state.LogHighlight, "[%s] 清理完成 删除=%d 失败=%d 释放=%s",
+			label, deleted, failed, Util.FormatSize(freed))
 
 		for _, r := range results {
 			if r.Success {
-				AppendLog(fmt.Sprintf("  ✓ 已删除: %s", r.Path))
+				AppLog(state.LogSuccess, "  ✓ 已删除: %s", r.Path)
 			} else if r.Skipped {
-				AppendLog(fmt.Sprintf("  ⊘ 已跳过: %s (%v)", r.Path, r.Err))
+				AppLog(state.LogWarn, "  ⊘ 已跳过: %s (%v)", r.Path, r.Err)
 			} else {
-				AppendLog(fmt.Sprintf("  ✗ 删除失败: %s (错误: %v)", r.Path, r.Err))
+				AppLog(state.LogError, "  ✗ 删除失败: %s (错误: %v)", r.Path, r.Err)
 			}
 		}
 
@@ -432,6 +487,7 @@ func invalidateTabsWithIDs(deletedIDs map[string]struct{}) {
 		{state.TabUser, state.State.UserItems},
 		{state.TabResidual, state.State.ResidualItems},
 		{state.TabEmptyDir, state.State.EmptyDirItems},
+		{state.TabNonC, state.State.NonCItems},
 	}
 	for _, b := range tabBuckets {
 		for _, it := range b.items {
@@ -572,6 +628,8 @@ func RunConfirmedClean() {
 		items = state.State.DupCleanItems
 	case state.TabEmptyDir:
 		items = state.State.EmptyDirItems
+	case state.TabNonC:
+		items = state.State.NonCItems
 	default:
 		AppendLog(fmt.Sprintf("[RunConfirmedClean] 未知 tab %d，取消清理", tab))
 		state.State.ConfirmOpen = false
@@ -603,11 +661,17 @@ func CancelConfirmedClean() {
 	state.State.ConfirmItems = nil
 }
 
-// AppendLog 把一行日志写入 state.State.Logs，超过 200 条时丢弃最早。
-func AppendLog(line string) {
+// AppLog 写入一条彩色日志，超过 200 条时丢弃最早。
+func AppLog(level state.LogLevel, format string, args ...interface{}) {
 	ts := time.Now().Format("15:04:05")
-	state.State.Logs = append(state.State.Logs, "["+ts+"] "+line)
+	text := "[" + ts + "] " + fmt.Sprintf(format, args...)
+	state.State.Logs = append(state.State.Logs, state.LogLine{Text: text, Level: level})
 	if len(state.State.Logs) > 200 {
 		state.State.Logs = state.State.Logs[len(state.State.Logs)-200:]
 	}
+}
+
+// AppendLog 向后兼容的纯文本日志（默认 Info 级别）。
+func AppendLog(line string) {
+	AppLog(state.LogInfo, "%s", line)
 }

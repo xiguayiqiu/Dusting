@@ -50,21 +50,20 @@ func isHiddenPath(path string) bool {
 
 // ScanUserFolder 扫描用户目录下可清理的位置：
 //  1. 固定大项：Downloads（默认不勾选）、Recent、缩略图缓存
-//  2. 发现式扫描 USERPROFILE 根下一级：忽略 AppData 与用户数据目录，
-//     把隐藏文件与 .xxx 隐藏文件夹列为可清理项
+//  2. 隐藏文件（.xxx 文件），含系统跳过规则
+//  3. 隐藏目录（.xxx 文件夹）→ 多信号僵尸分析 + 已安装/便携判定
 func ScanUserFolder(pf ProgressFunc) []ScanItem {
 	userProfile := os.Getenv("USERPROFILE")
-	items := make([]ScanItem, 0, 8)
+	items := make([]ScanItem, 0, 32)
 	if pf != nil {
 		pf(0, "开始扫描用户文件夹…")
 	}
 
 	// --- 固定大项 ---
-	// Downloads - 整目录
 	if userProfile != "" {
 		dl := filepath.Join(userProfile, "Downloads")
 		if pf != nil {
-			pf(0.2, "扫描: Downloads")
+			pf(0.15, "扫描: Downloads")
 		}
 		if Util.PathExists(dl) {
 			items = append(items, ScanItem{
@@ -73,18 +72,18 @@ func ScanUserFolder(pf ProgressFunc) []ScanItem {
 				Name:     "下载目录（Downloads）",
 				Path:     dl,
 				Size:     Util.DirSize(dl),
-				Selected: false, // Downloads 含用户文件，默认不勾选（需用户明确决定）
+				Selected: false,
 				IsDir:    true,
 				Note:     "请确认无重要文件后再清理",
 			})
 		}
 	}
 
-	// Recent（最近访问的快捷方式）
+	// Recent
 	if v := os.Getenv("APPDATA"); v != "" {
 		p := filepath.Join(v, "Microsoft", "Windows", "Recent")
 		if pf != nil {
-			pf(0.4, "扫描: Recent")
+			pf(0.3, "扫描: Recent")
 		}
 		if Util.PathExists(p) {
 			items = append(items, ScanItem{
@@ -93,7 +92,7 @@ func ScanUserFolder(pf ProgressFunc) []ScanItem {
 				Name:     "最近访问 (Recent)",
 				Path:     p,
 				Size:     Util.DirSize(p),
-				Selected: true, // 默认勾选（缓存文件，安全）
+				Selected: false,
 				IsDir:    true,
 				Note:     "快捷方式缓存，可安全清理",
 			})
@@ -104,7 +103,7 @@ func ScanUserFolder(pf ProgressFunc) []ScanItem {
 	if v := os.Getenv("LOCALAPPDATA"); v != "" {
 		p := filepath.Join(v, "Microsoft", "Windows", "Explorer")
 		if pf != nil {
-			pf(0.6, "扫描: 缩略图")
+			pf(0.45, "扫描: 缩略图")
 		}
 		if Util.PathExists(p) {
 			items = append(items, ScanItem{
@@ -113,65 +112,203 @@ func ScanUserFolder(pf ProgressFunc) []ScanItem {
 				Name:     "缩略图缓存",
 				Path:     p,
 				Size:     Util.DirSize(p),
-				Selected: true, // 默认勾选（缩略图数据库，可重新生成）
+				Selected: false,
 				IsDir:    true,
 				Note:     "缩略图数据库",
 			})
 		}
 	}
 
-	// --- 隐藏文件 / .xxx 文件夹（忽略 AppData 与用户数据目录）---
+	// --- 隐藏目录：多信号动态分析 ---
+	if userProfile != "" {
+		// 初始化已安装程序列表与运行进程列表（复用 AppDataClean 的缓存）
+		initInstalledSet()
+		initRunningSet()
+
+		if pf != nil {
+			pf(0.6, "发现隐藏目录…")
+		}
+		entries, err := os.ReadDir(userProfile)
+		if err == nil {
+			total := 0
+			for _, e := range entries {
+				if e.IsDir() && !userSkipDirs[strings.ToLower(e.Name())] {
+					total++
+				}
+			}
+			idx := 0
+			for _, e := range entries {
+				if !e.IsDir() {
+					continue
+				}
+				name := e.Name()
+				path := filepath.Join(userProfile, name)
+				if userSkipDirs[strings.ToLower(name)] {
+					continue
+				}
+				if !isHiddenPath(path) {
+					continue
+				}
+				idx++
+				if pf != nil && total > 0 {
+					pf(0.6+float32(idx)/float32(total)*0.3, "分析隐藏目录: "+name)
+				}
+
+				// 已安装程序匹配 → 仅信息展示
+				if fuzzyMatchInstalled(name) {
+					running := isRunning(name)
+					rn := ""
+					if running {
+						rn = "（程序正在运行）"
+					}
+					items = append(items, ScanItem{
+						ID:       "user-installed-" + sanitize(filepath.ToSlash(path)),
+						Category: "已安装程序",
+						Name:     name + "（隐藏）",
+						Path:     path,
+						Size:     0,
+						Selected: false,
+						IsDir:    true,
+						Note:     "程序仍安装，该目录为其用户级数据/缓存" + rn,
+					})
+					continue
+				}
+
+				// 多信号采样分析
+				score := analyzeOrphanDir(path)
+				lv := score.level()
+				running := isRunning(name)
+
+				switch {
+				case lv == "sure":
+					ageLabel := formatAgeDays(score.newestAge)
+					if ageLabel != "" {
+						ageLabel = " · " + ageLabel
+					}
+					items = append(items, ScanItem{
+						ID:       "user-orphan-sure-" + sanitize(filepath.ToSlash(path)),
+						Category: "僵尸目录·确认",
+						Name:     name + ageLabel + "（隐藏）",
+						Path:     path,
+						Size:     Util.DirSize(path),
+						Selected: false,
+						IsDir:    true,
+						Note:     score.note(lv),
+					})
+
+				case lv == "zombie":
+					ageLabel := formatAgeDays(score.newestAge)
+					if ageLabel != "" {
+						ageLabel = " · " + ageLabel
+					}
+					items = append(items, ScanItem{
+						ID:       "user-orphan-" + sanitize(filepath.ToSlash(path)),
+						Category: "僵尸目录",
+						Name:     name + ageLabel + "（隐藏）",
+						Path:     path,
+						Size:     Util.DirSize(path),
+						Selected: false,
+						IsDir:    true,
+						Note:     score.note(lv),
+					})
+
+				case lv == "recent":
+					ageLabel := formatAgeDays(score.newestAge)
+					if ageLabel != "" {
+						ageLabel = " · " + ageLabel
+					}
+					items = append(items, ScanItem{
+						ID:       "user-orphan-recent-" + sanitize(filepath.ToSlash(path)),
+						Category: "可能残留",
+						Name:     name + ageLabel + "（隐藏）",
+						Path:     path,
+						Size:     Util.DirSize(path),
+						Selected: false,
+						IsDir:    true,
+						Note:     score.note(lv),
+					})
+
+				case lv == "portable":
+					rt := ""
+					if running {
+						rt = "，当前正在运行"
+					}
+					items = append(items, ScanItem{
+						ID:       "user-portable-" + sanitize(filepath.ToSlash(path)),
+						Category: "便携版应用",
+						Name:     name + "（隐藏）",
+						Path:     path,
+						Size:     0,
+						Selected: false,
+						IsDir:    true,
+						Note:     "含可执行文件，可能为便携版/绿色软件" + rt + "，不建议删除",
+					})
+
+				default:
+					// 兜底：既不在已安装列表中，也无明确信号
+					if running {
+						items = append(items, ScanItem{
+							ID:       "user-running-" + sanitize(filepath.ToSlash(path)),
+							Category: "运行中应用",
+							Name:     name + "（隐藏）",
+							Path:     path,
+							Size:     0,
+							Selected: false,
+							IsDir:    true,
+							Note:     "对应进程正在运行，可能为绿色软件，不建议删除",
+						})
+					} else {
+						// 传统行为：标记为隐藏文件夹，默认不勾选
+						items = append(items, ScanItem{
+							ID:       "user-hidden-dir-" + sanitize(name),
+							Category: "隐藏文件夹",
+							Name:     name + "（隐藏文件夹）",
+							Path:     path,
+							Size:     Util.DirSize(path),
+							Selected: false,
+							IsDir:    true,
+							Note:     "隐藏/点开头文件夹，删除前请确认",
+						})
+					}
+				}
+			}
+		}
+	}
+
+	// --- 隐藏文件（不参与分析，保持原有逻辑）---
 	if userProfile != "" {
 		if pf != nil {
-			pf(0.7, "扫描隐藏文件与隐藏文件夹…")
+			pf(0.92, "扫描隐藏文件…")
 		}
 		entries, err := os.ReadDir(userProfile)
 		if err == nil {
 			for _, e := range entries {
+				if e.IsDir() {
+					continue
+				}
 				path := filepath.Join(userProfile, e.Name())
 				name := e.Name()
-				if e.IsDir() {
-					// 忽略 AppData / 用户数据目录
-					if userSkipDirs[strings.ToLower(name)] {
-						continue
-					}
-					if !isHiddenPath(path) {
-						continue
-					}
-					items = append(items, ScanItem{
-						ID:       "user-hidden-dir-" + sanitize(name),
-						Category: "隐藏文件夹",
-						Name:     name + "（隐藏文件夹）",
-						Path:     path,
-						Size:     Util.DirSize(path),
-						Selected: false, // 默认不勾选，删除前请确认
-						IsDir:    true,
-						Note:     "隐藏/点开头文件夹，删除前请确认",
-					})
-				} else {
-					// 跳过系统配置文件
-					low := strings.ToLower(name)
-					if strings.HasPrefix(low, "ntuser") || low == "desktop.ini" {
-						continue
-					}
-					if !isHiddenPath(path) {
-						continue
-					}
-					size := int64(0)
-					if info, ierr := e.Info(); ierr == nil {
-						size = info.Size()
-					}
-					items = append(items, ScanItem{
-						ID:       "user-hidden-file-" + sanitize(name),
-						Category: "隐藏文件",
-						Name:     name + "（隐藏文件）",
-						Path:     path,
-						Size:     size,
-						Selected: false, // 默认不勾选，删除前请确认
-						IsDir:    false,
-						Note:     "隐藏文件，删除前请确认",
-					})
+				low := strings.ToLower(name)
+				if strings.HasPrefix(low, "ntuser") || low == "desktop.ini" {
+					continue
 				}
+				if !isHiddenPath(path) {
+					continue
+				}
+				size := int64(0)
+				if info, ierr := e.Info(); ierr == nil {
+					size = info.Size()
+				}
+				items = append(items, ScanItem{
+					ID:       "user-hidden-file-" + sanitize(name),
+					Category: "隐藏文件",
+					Name:     name + "（隐藏文件）",
+					Path:     path,
+					Size:     size,
+					Selected: false,
+					IsDir:    false,
+					Note:     "隐藏文件，删除前请确认",
+				})
 			}
 		}
 	}
