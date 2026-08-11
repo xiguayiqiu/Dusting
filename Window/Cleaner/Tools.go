@@ -274,6 +274,40 @@ func SetShortcutArrowHidden(hidden bool) error {
 	return k.DeleteValue("29")
 }
 
+// timeZoneInfoKey 时区信息注册表路径（RealTimeIsUniversal 控制硬件时钟解释方式）。
+const timeZoneInfoKey = `SYSTEM\CurrentControlSet\Control\TimeZoneInformation`
+
+// IsRTCUTCEnabled 检查 Windows 是否已把硬件时钟(RTC)按 UTC 解释。
+// RealTimeIsUniversal=1 表示 UTC，与 Linux 一致，可修复双系统时间错乱。
+func IsRTCUTCEnabled() bool {
+	k, err := registry.OpenKey(registry.LOCAL_MACHINE, timeZoneInfoKey, registry.QUERY_VALUE)
+	if err != nil {
+		return false
+	}
+	defer k.Close()
+	v, _, err := k.GetIntegerValue("RealTimeIsUniversal")
+	if err != nil {
+		return false
+	}
+	return v == 1
+}
+
+// SetRTCUTC 设置 Windows 是否把硬件时钟按 UTC 解释（修复 Linux/Windows 双系统时间错乱）。
+// enabled=true → RealTimeIsUniversal=1（推荐，与 Linux 默认行为一致）；
+// false → 恢复默认（本地时间）。需要管理员权限，重启 Windows 后生效。
+func SetRTCUTC(enabled bool) error {
+	v := uint32(0)
+	if enabled {
+		v = 1
+	}
+	k, _, err := registry.CreateKey(registry.LOCAL_MACHINE, timeZoneInfoKey, registry.SET_VALUE)
+	if err != nil {
+		return err
+	}
+	defer k.Close()
+	return k.SetDWordValue("RealTimeIsUniversal", v)
+}
+
 // fastStartupKey 快速启动(HiberbootEnabled)注册表路径（HKLM，需管理员）。
 const fastStartupKey = `SYSTEM\CurrentControlSet\Control\Session Manager\Power`
 

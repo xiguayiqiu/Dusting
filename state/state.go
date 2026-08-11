@@ -104,6 +104,7 @@ type AppState struct {
 	AeroLiteThemeOn     bool // 隐藏的 Aero Lite 精简主题
 	LatencySensitiveOn  bool // 延迟检测优化（LatencySensitive）
 	ShortcutArrowHidden bool // 快捷方式右下角小箭头是否已隐藏
+	RTCUTC              bool // 硬件时钟按 UTC 解释（双系统时间修复）
 
 	// 扫描时间戳：每个 tab 是否已扫描且结果仍有效。
 	// 零值 = 未扫描或清理后已失效（需重新扫描）；非零 = 扫描已生效。

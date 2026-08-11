@@ -79,6 +79,7 @@ func toolsView() g.Widget {
 		state.State.AeroLiteThemeOn = Cleaner.IsAeroLiteThemeEnabled()
 		state.State.LatencySensitiveOn = Cleaner.IsLatencySensitiveEnabled()
 		state.State.ShortcutArrowHidden = Cleaner.IsShortcutArrowHidden()
+		state.State.RTCUTC = Cleaner.IsRTCUTCEnabled()
 	}
 
 	// 功能 1：休眠文件开关（hiberfil.sys）
@@ -380,6 +381,21 @@ func toolsView() g.Widget {
 				actions.AppendLog("已恢复快捷方式箭头（重启资源管理器后完全生效）")
 			}
 		})
+	// 25：修复 Linux/Windows 双系统时间错乱（硬件时钟按 UTC 解释）
+	rtcBtn := toolButton("双系统时间修复", "修复 Linux/Windows 双系统切换后的时间错乱\n（Windows 将硬件时钟按 UTC 解释，与 Linux 一致；\n需管理员，重启 Windows 生效；再次点击恢复默认）",
+		state.State.RTCUTC, func() {
+			next := !state.State.RTCUTC
+			if err := Cleaner.SetRTCUTC(next); err != nil {
+				actions.AppendLog("双系统时间修复 设置失败: " + err.Error())
+				return
+			}
+			state.State.RTCUTC = next
+			if next {
+				actions.AppendLog("已启用硬件时钟 UTC（重启 Windows 后生效，时间不再错乱）")
+			} else {
+				actions.AppendLog("已恢复硬件时钟为本地时间（重启 Windows 后生效）")
+			}
+		})
 
 	// 分类布局：每个分类一个标题 + 4 列网格，避免按钮过多眼花
 	return g.Column(
@@ -413,7 +429,7 @@ func toolsView() g.Widget {
 
 		SectionHeader("系统设置"),
 		toolsGrid(openBtns[21], openBtns[28], openBtns[26], openBtns[25], openBtns[32], openBtns[24],
-			openBtns[33], godBtn, openBtns[23]),
+			openBtns[33], godBtn, openBtns[23], rtcBtn),
 		g.Spacing(),
 
 		SectionHeader("辅助与工具"),
