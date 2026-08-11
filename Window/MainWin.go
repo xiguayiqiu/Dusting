@@ -12,7 +12,7 @@ import (
 )
 
 const (
-	Version  = "26.8.11"
+	Version  = "26.8.12"
 	winTitle = "逐尘 (Dusting) - Windows 垃圾清理 [ 作者: 弈秋啊 ] " + Version
 	winW     = 1400 // 初始窗口宽度
 	winH     = 900  // 初始窗口高度
